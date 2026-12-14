@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -104,6 +105,59 @@ class ThreadPool {
     return fut.get();
   }
 
+  // Calls fn(i) for every i in [begin, end). The range is split recursively;
+  // halves land in the local deque so idle workers steal large chunks first.
+  // grain == 0 picks ~8 chunks per worker. Rethrows the first exception.
+  // Safe to call from inside a task (the caller helps while waiting).
+  template <typename F>
+  void parallel_for(std::size_t begin, std::size_t end, F&& fn, std::size_t grain = 0) {
+    if (begin >= end) return;
+    const std::size_t n = end - begin;
+    if (grain == 0) grain = std::max<std::size_t>(1, n / (workers_.size() * 8));
+
+    struct State {
+      std::atomic<std::size_t> remaining;
+      std::atomic<bool> failed{false};
+      std::exception_ptr error;
+      std::promise<void> done;
+      std::decay_t<F>* body;
+      std::size_t grain;
+    };
+    std::decay_t<F> body(std::forward<F>(fn));
+    auto st = std::make_shared<State>();
+    st->remaining.store(n, std::memory_order_relaxed);
+    st->body = &body;
+    st->grain = grain;
+    std::future<void> fut = st->done.get_future();
+
+    post([this, st, begin, end] { pf_split(st, begin, end); });
+    wait_help(fut);
+  }
+
+ private:
+  template <typename StatePtr>
+  void pf_split(const StatePtr& st, std::size_t lo, std::size_t hi) {
+    while (hi - lo > st->grain) {
+      std::size_t mid = lo + (hi - lo) / 2;
+      post([this, st, mid, hi] { pf_split(st, mid, hi); });
+      hi = mid;
+    }
+    if (!st->failed.load(std::memory_order_relaxed)) {
+      try {
+        for (std::size_t i = lo; i < hi; ++i) (*st->body)(i);
+      } catch (...) {
+        if (!st->failed.exchange(true, std::memory_order_acq_rel)) st->error = std::current_exception();
+      }
+    }
+    if (st->remaining.fetch_sub(hi - lo, std::memory_order_acq_rel) == hi - lo) {
+      if (st->error)
+        st->done.set_exception(st->error);
+      else
+        st->done.set_value();
+    }
+  }
+
+ public:
   // Blocks until no task is queued or running. Must not be called from a worker.
   void wait_idle() {
     std::unique_lock<std::mutex> lk(idle_mu_);

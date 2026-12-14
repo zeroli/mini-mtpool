@@ -72,8 +72,8 @@ inline int run_all() {
 
 #define EXPECT_EQ(a, b)                                                     \
   do {                                                                      \
-    auto&& va_ = (a);                                                       \
-    auto&& vb_ = (b);                                                       \
+    const auto va_ = (a);                                                   \
+    const auto vb_ = (b);                                                   \
     if (!(va_ == vb_)) {                                                    \
       std::ostringstream os_;                                               \
       os_ << va_ << " vs " << vb_;                                          \

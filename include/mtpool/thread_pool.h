@@ -1,10 +1,12 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -13,22 +15,43 @@
 #include "mtpool/config.h"
 #include "mtpool/mpmc_queue.h"
 #include "mtpool/task.h"
+#include "mtpool/ws_deque.h"
 
 namespace mtpool {
 
 struct PoolOptions {
   std::size_t threads = 0;                 // 0 => hardware_concurrency
   std::size_t global_queue_capacity = 1 << 16;
+  std::size_t local_queue_capacity = 256;  // initial; local deques grow on demand
   unsigned spin_rounds = 64;               // busy-poll rounds before parking
 };
 
+struct PoolStats {
+  std::uint64_t executed = 0;
+  std::uint64_t local_pops = 0;
+  std::uint64_t global_pops = 0;
+  std::uint64_t steals = 0;
+};
+
 class ThreadPool {
+  struct alignas(kCacheLine) Worker {
+    explicit Worker(std::size_t idx, std::size_t cap)
+        : deque(cap), index(idx), rng(0x9E3779B97F4A7C15ull * (idx + 1)) {}
+    WorkStealingDeque<TaskBase*> deque;
+    std::size_t index;
+    std::uint64_t rng;
+    // Written only by the owning worker; relaxed atomics so stats() may read them.
+    std::atomic<std::uint64_t> executed{0}, local_pops{0}, global_pops{0}, steals{0};
+  };
+
  public:
   explicit ThreadPool(PoolOptions opt = {}) : opt_(opt), global_(opt.global_queue_capacity) {
     std::size_t n = opt_.threads ? opt_.threads : std::thread::hardware_concurrency();
     if (n == 0) n = 1;
-    workers_.reserve(n);
-    for (std::size_t i = 0; i < n; ++i) workers_.emplace_back([this] { worker_loop(); });
+    for (std::size_t i = 0; i < n; ++i)
+      workers_.push_back(std::make_unique<Worker>(i, opt_.local_queue_capacity));
+    threads_.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) threads_.emplace_back([this, i] { worker_loop(i); });
   }
 
   explicit ThreadPool(std::size_t threads) : ThreadPool(make_opt(threads)) {}
@@ -44,7 +67,7 @@ class ThreadPool {
       stop_.store(true, std::memory_order_seq_cst);
     }
     park_cv_.notify_all();
-    for (auto& t : workers_) t.join();
+    for (auto& t : threads_) t.join();
   }
 
   std::size_t size() const noexcept { return workers_.size(); }
@@ -61,6 +84,26 @@ class ThreadPool {
     return std::move(fut);
   }
 
+  // Waits for a future. Called from a worker of this pool, it keeps executing
+  // other tasks meanwhile, so recursive fork/join cannot starve the pool.
+  template <typename R>
+  R wait_help(std::future<R>& fut) {
+    if (Worker* w = current_worker()) {
+      unsigned idle = 0;
+      while (fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        if (TaskBase* t = find_task(*w)) {
+          execute(*w, t);
+          idle = 0;
+        } else if (++idle < 64) {
+          cpu_relax();
+        } else {
+          std::this_thread::yield();
+        }
+      }
+    }
+    return fut.get();
+  }
+
   // Blocks until no task is queued or running. Must not be called from a worker.
   void wait_idle() {
     std::unique_lock<std::mutex> lk(idle_mu_);
@@ -72,6 +115,23 @@ class ThreadPool {
     return exceptions_.load(std::memory_order_relaxed);
   }
 
+  PoolStats stats() const {
+    PoolStats s;
+    for (auto& w : workers_) {
+      s.executed += w->executed.load(std::memory_order_relaxed);
+      s.local_pops += w->local_pops.load(std::memory_order_relaxed);
+      s.global_pops += w->global_pops.load(std::memory_order_relaxed);
+      s.steals += w->steals.load(std::memory_order_relaxed);
+    }
+    return s;
+  }
+
+  // Index of the calling worker in this pool, or -1 for external threads.
+  int current_worker_index() const noexcept {
+    Worker* w = current_worker();
+    return w ? static_cast<int>(w->index) : -1;
+  }
+
  private:
   static PoolOptions make_opt(std::size_t threads) {
     PoolOptions o;
@@ -79,26 +139,78 @@ class ThreadPool {
     return o;
   }
 
+  struct TlsSlot {
+    const ThreadPool* pool = nullptr;
+    Worker* worker = nullptr;
+  };
+  static TlsSlot& tls() {
+    static thread_local TlsSlot slot;
+    return slot;
+  }
+  Worker* current_worker() const noexcept {
+    TlsSlot& s = tls();
+    return s.pool == this ? s.worker : nullptr;
+  }
+
   void enqueue(TaskBase* t) {
     in_flight_.fetch_add(1, std::memory_order_relaxed);
-    while (!global_.try_push(t)) std::this_thread::yield();  // back-pressure when full
+    if (Worker* w = current_worker()) {
+      w->deque.push(t);  // unbounded, owner-only, no contention
+    } else {
+      while (!global_.try_push(t)) std::this_thread::yield();  // back-pressure when full
+    }
     notify_one();
   }
 
-  TaskBase* find_task() {
+  static std::uint64_t next_rand(std::uint64_t& x) noexcept {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    return x;
+  }
+
+  // Lookup order: own deque (LIFO, hot cache) -> global queue -> steal (FIFO).
+  TaskBase* find_task(Worker& w) {
+    if (auto t = w.deque.pop()) {
+      w.local_pops.fetch_add(1, std::memory_order_relaxed);
+      return *t;
+    }
     TaskBase* t = nullptr;
-    if (global_.try_pop(t)) return t;
+    if (global_.try_pop(t)) {
+      w.global_pops.fetch_add(1, std::memory_order_relaxed);
+      return t;
+    }
+    const std::size_t n = workers_.size();
+    if (n > 1) {
+      std::size_t start = static_cast<std::size_t>(next_rand(w.rng) % n);
+      for (std::size_t k = 0; k < n; ++k) {
+        Worker& victim = *workers_[(start + k) % n];
+        if (&victim == &w) continue;
+        if (auto s = victim.deque.steal()) {
+          w.steals.fetch_add(1, std::memory_order_relaxed);
+          // The victim still has work: wake a sleeper to help (wake-up cascade).
+          if (!victim.deque.empty_approx()) notify_one();
+          return *s;
+        }
+      }
+    }
     return nullptr;
   }
 
-  bool has_visible_work() const { return !global_.empty_approx(); }
+  bool has_visible_work() const {
+    if (!global_.empty_approx()) return true;
+    for (auto& w : workers_)
+      if (!w->deque.empty_approx()) return true;
+    return false;
+  }
 
-  void execute(TaskBase* t) {
+  void execute(Worker& w, TaskBase* t) {
     try {
       TaskBase::run_and_destroy(t);
     } catch (...) {
       exceptions_.fetch_add(1, std::memory_order_relaxed);
     }
+    w.executed.fetch_add(1, std::memory_order_relaxed);
     if (in_flight_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       std::lock_guard<std::mutex> lk(idle_mu_);
       idle_cv_.notify_all();
@@ -124,11 +236,13 @@ class ThreadPool {
     return !(stop_.load(std::memory_order_relaxed) && !has_visible_work());
   }
 
-  void worker_loop() {
+  void worker_loop(std::size_t idx) {
+    Worker& w = *workers_[idx];
+    tls() = TlsSlot{this, &w};
     unsigned idle_rounds = 0;
     for (;;) {
-      if (TaskBase* t = find_task()) {
-        execute(t);
+      if (TaskBase* t = find_task(w)) {
+        execute(w, t);
         idle_rounds = 0;
         continue;
       }
@@ -141,13 +255,15 @@ class ThreadPool {
         continue;
       }
       idle_rounds = 0;
-      if (!park()) return;
+      if (!park()) break;
     }
+    tls() = TlsSlot{};
   }
 
   PoolOptions opt_;
   MPMCQueue<TaskBase*> global_;
-  std::vector<std::thread> workers_;
+  std::vector<std::unique_ptr<Worker>> workers_;
+  std::vector<std::thread> threads_;
 
   alignas(kCacheLine) std::atomic<std::int64_t> in_flight_{0};
   alignas(kCacheLine) std::atomic<int> sleepers_{0};

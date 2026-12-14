@@ -38,7 +38,7 @@ worker 获取任务的顺序（缓存局部性优先）：
 | `include/mtpool/config.h` | 缓存行常量、`cpu_relax`、2 的幂工具 |
 | `include/mtpool/mpmc_queue.h` | 有界 MPMC 无锁队列 |
 | `include/mtpool/ws_deque.h` | Chase-Lev 工作窃取双端队列 |
-| `include/mtpool/task.h` | 类型擦除、仅可移动的任务对象 |
+| `include/mtpool/task.h` | 侵入式类型擦除任务节点（队列只传 `TaskBase*`） |
 | `include/mtpool/thread_pool.h` | 线程池（worker、窃取、park、API） |
 | `tests/` | 自带零依赖测试框架 `mini_test.h` + 各模块单元测试 |
 | `bench/` | 性能基准 |
@@ -51,10 +51,10 @@ worker 获取任务的顺序（缓存局部性优先）：
 | `v0.1-skeleton` | CMake 工程、测试框架、基础工具 | `docs/01-skeleton.md` |
 | `v0.2-mpmc-queue` | 有界 MPMC 无锁队列 | `docs/02-mpmc-queue.md` |
 | `v0.3-ws-deque` | Chase-Lev 工作窃取双端队列（可扩容） | `docs/03-ws-deque.md` |
-| `v0.4-task` | 小对象优化的类型擦除 Task | `docs/04-task.md` |
-| `v0.5-basic-pool` | 基础线程池：全局队列 + future | `docs/05-basic-pool.md` |
+| `v0.4-task` | 侵入式类型擦除任务节点 + future 任务 | `docs/04-task.md` |
+| `v0.5-basic-pool` | 基础线程池：全局队列 + future + park 协议 + `wait_idle` | `docs/05-basic-pool.md` |
 | `v0.6-work-stealing` | 本地 deque + 随机窃取 + 自适应 park | `docs/06-work-stealing.md` |
-| `v0.7-parallel-bench` | `parallel_for`、`wait_idle`、基准测试 | `docs/07-parallel-bench.md` |
+| `v0.7-parallel-bench` | `parallel_for`、基准测试 | `docs/07-parallel-bench.md` |
 
 ## 4. 构建与测试
 
